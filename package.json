@@ -1,0 +1,25 @@
+{
+  "name": "opencode-antigravity",
+  "version": "0.1.0",
+  "description": "Use the Antigravity CLI (agy acp) as a thin-client provider in OpenCode",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@ai-sdk/provider": "3.0.19",
+    "@opencode/plugin": "2.4.4",
+    "@types/bun": "latest",
+    "effect": "4.1.0",
+    "typescript": "^5.9.0"
+  }
+}
