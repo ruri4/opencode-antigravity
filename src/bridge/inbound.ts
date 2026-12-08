@@ -10,7 +10,7 @@ import {
 /** Everything the inbound ACP handlers need from the bridge. */
 export interface InboundContext {
   host: BridgeHost
-  live: Map<string, LiveSession>
+  findLive: (agySessionId: string) => LiveSession | undefined
   agyToSession: Map<string, string>
   turns: Map<string, ActiveTurn>
   forms: Map<string, (answer: Record<string, unknown> | undefined) => void>
@@ -28,7 +28,7 @@ export class BridgeInbound {
   constructor(private readonly ctx: InboundContext) {}
 
   handleNotification(method: string, params: any) {
-    const { live, agyToSession, turns, bridgedCalls, log } = this.ctx
+    const { agyToSession, turns, bridgedCalls, log } = this.ctx
     if (method !== "session/update" || !params?.sessionId) return
     const update = params.update
     const sessionID = agyToSession.get(params.sessionId)
@@ -39,7 +39,7 @@ export class BridgeInbound {
       void this.adoptAgyTitle(sessionID, update.title)
     }
     if (update?.sessionUpdate === "usage_update" && typeof update.size === "number") {
-      const session = live.get(params.sessionId)
+      const session = this.ctx.findLive(params.sessionId)
       const model = session && optionFor(session, "model")?.currentValue
       if (typeof model === "string") this.ctx.onContextSize?.(model, update.size)
     }

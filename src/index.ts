@@ -52,10 +52,12 @@ export default {
     const toolFilter = typeof options.opencodeTools === "object" ? options.opencodeTools : {}
     const runner = options.opencodeTools ? new ToolRunner(ctx as any, toolFilter, log) : undefined
     const bridge = new Bridge(ctx as any, options, log, runner && {
+      catalog: () => runner.catalog(),
       list: () => runner.list(),
       call: (sessionID, agent, name, args, signal) => runner.call(sessionID, agent, name, args, signal),
     })
     ;(globalThis as Record<symbol, unknown>)[BRIDGE_KEY] = bridge
+    await bridge.cleanupStaleAgents().catch((error) => log("could not clean up stale agent files", { error: String(error) }))
 
     // Cache the model list per agy binary, so different installs (or a test stand-in) don't mix.
     let binary: string | undefined
@@ -103,6 +105,10 @@ export default {
       { providerID: PROVIDER_ID },
     )
 
+    await ctx.agent.transform(() => {
+      void bridge.syncAgentFiles().catch((error) => log("could not sync agent files", { error: String(error) }))
+    })
+
     // --- thin-client hooks -----------------------------------------------------------------
 
     // Tell the model which kind of request this is; only "primary" (the agent loop) is served.
@@ -113,7 +119,8 @@ export default {
       (event) => {
         event.headers[KIND_HEADER] = event.kind
         sessionBridges().set(event.sessionID, bridge)
-        bridge.setAgent(event.sessionID, event.agent)
+        // Auxiliary requests (titles, compaction, ...) may carry a different agent; keep the session's.
+        if (event.kind === "primary") bridge.setAgent(event.sessionID, event.agent)
       },
       { providerID: PROVIDER_ID },
     )
@@ -213,9 +220,9 @@ export default {
       }
     })()
 
-    return () => {
+    return async () => {
       events.abort()
-      bridge.dispose()
+      await bridge.dispose()
       const global = globalThis as Record<symbol, unknown>
       if (global[BRIDGE_KEY] === bridge) delete global[BRIDGE_KEY]
       for (const [sessionID, owner] of sessionBridges()) if (owner === bridge) sessionBridges().delete(sessionID)

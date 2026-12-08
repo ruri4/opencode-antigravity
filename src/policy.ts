@@ -39,3 +39,7 @@ export const REPLAY_REFUSED =
 
 export const RESUME_FAILED =
   "the Antigravity conversation behind this session could not be reopened, and the plugin never replays history into Antigravity. Start a new session."
+
+export function agentSwitchRefused(from: string, to: string): string {
+  return `Antigravity binds an agent persona when a session starts and cannot switch from "${from}" to "${to}" mid-session. Start a new session or switch back to "${from}".`
+}

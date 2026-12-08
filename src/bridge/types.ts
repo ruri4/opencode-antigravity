@@ -1,3 +1,4 @@
+import type { AgentSpec } from "../agents.ts"
 import type { McpCallResult, McpTool } from "../mcp.ts"
 import type { ToolFilter } from "../tools.ts"
 
@@ -16,10 +17,14 @@ export interface BridgeOptions {
    * `true` exposes every tool; an object filters by tool ID. Off by default.
    */
   opencodeTools?: boolean | ToolFilter
+  /** Where generated Antigravity agent files live. Defaults to `~/.gemini/config/agents`. */
+  agentsDir?: string
 }
 
 /** Runs OpenCode tools on Antigravity's behalf. */
 export interface ToolHost {
+  /** Every exposed tool with its full schema, before the discovery helpers are added. */
+  catalog?(): Promise<McpTool[]>
   list(): Promise<McpTool[]>
   call(sessionID: string, agent: string, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<McpCallResult>
 }
@@ -42,6 +47,8 @@ export interface BridgeHost {
   }
   permission: { assert(input: any): Promise<void> }
   location: { directory: string }
+  /** OpenCode's agents, when the host exposes them: one Antigravity front per agent. */
+  agent?: { get(input: { agentID: string }): Promise<{ data?: AgentSpec } | AgentSpec | undefined> }
 }
 
 /** Receives Antigravity's `session/update` payloads for one running turn. */
@@ -74,6 +81,8 @@ export interface TurnResult {
 export interface SessionRecord {
   agySessionId: string
   cwd: string
+  /** The OpenCode agent this session was created under. */
+  agent?: string
 }
 
 export interface LiveSession {
