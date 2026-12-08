@@ -2,7 +2,7 @@ import type { Plugin } from "@opencode/plugin"
 import { Bridge, type BridgeOptions } from "./bridge.ts"
 import { type Catalog, type CatalogModel, defaultContext, listModels } from "./catalog.ts"
 import { KIND_HEADER, PROVIDER_ID } from "./model.ts"
-import { BRIDGE_KEY, createAntigravity } from "./sdk.ts"
+import { BRIDGE_KEY, createAntigravity, sessionBridges } from "./sdk.ts"
 import { ToolRunner } from "./tools.ts"
 
 const PACKAGE = "aisdk:" + new URL("./sdk.ts", import.meta.url).href
@@ -106,10 +106,14 @@ export default {
     // --- thin-client hooks -----------------------------------------------------------------
 
     // Tell the model which kind of request this is; only "primary" (the agent loop) is served.
+    // This runs in the instance of the session's own location, so record that its bridge serves the
+    // session: the bridge's tools and permission requests belong to that location.
     await ctx.session.hook(
       "model.request",
       (event) => {
         event.headers[KIND_HEADER] = event.kind
+        sessionBridges().set(event.sessionID, bridge)
+        bridge.setAgent(event.sessionID, event.agent)
       },
       { providerID: PROVIDER_ID },
     )
@@ -169,7 +173,10 @@ export default {
           else if (event.type === "form.cancelled") bridge.resolveForm(event.data.id, undefined)
           else if (event.type === "session.deleted") {
             const sessionID = event.data?.sessionID ?? event.data?.id ?? event.data?.info?.id
-            if (typeof sessionID === "string") await bridge.forgetSession(sessionID)
+            if (typeof sessionID === "string") {
+              await bridge.forgetSession(sessionID)
+              if (sessionBridges().get(sessionID) === bridge) sessionBridges().delete(sessionID)
+            }
           }
         }
       } catch (error) {
@@ -211,6 +218,7 @@ export default {
       bridge.dispose()
       const global = globalThis as Record<symbol, unknown>
       if (global[BRIDGE_KEY] === bridge) delete global[BRIDGE_KEY]
+      for (const [sessionID, owner] of sessionBridges()) if (owner === bridge) sessionBridges().delete(sessionID)
     }
   },
 } satisfies Plugin.Plugin

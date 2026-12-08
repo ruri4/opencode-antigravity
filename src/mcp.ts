@@ -37,15 +37,22 @@ export class McpHttpServer {
   private readonly endpoints = new Map<string, McpEndpointHandler>()
   private base = ""
 
-  constructor(private readonly log: (message: string, extra?: Record<string, unknown>) => void = () => {}) {}
+  constructor(
+    private readonly log: (message: string, extra?: Record<string, unknown>) => void = () => {},
+    /** 0 picks a free port. */
+    private readonly port = 0,
+  ) {}
 
   /** Starts the server once and returns its base URL. */
   start(): Promise<string> {
     if (this.server) return Promise.resolve(this.base)
     this.starting ??= new Promise<string>((resolve, reject) => {
       const server = createServer((req, res) => void this.handle(req, res))
-      server.on("error", reject)
-      server.listen(0, "127.0.0.1", () => {
+      server.on("error", (error: NodeJS.ErrnoException) => {
+        this.starting = undefined
+        reject(error.code === "EADDRINUSE" ? new Error(`Port ${this.port} is already in use. Set opencodeTools.port to a free port.`) : error)
+      })
+      server.listen(this.port, "127.0.0.1", () => {
         const { port } = server.address() as AddressInfo
         this.server = server
         this.base = `http://127.0.0.1:${port}`
@@ -56,10 +63,10 @@ export class McpHttpServer {
     return this.starting
   }
 
-  /** Registers an endpoint and returns its URL and bearer token. */
-  async register(handler: McpEndpointHandler): Promise<{ url: string; token: string }> {
+  /** Registers an endpoint and returns its URL and bearer token. A fixed `token` must be hex. */
+  async register(handler: McpEndpointHandler, fixedToken?: string): Promise<{ url: string; token: string }> {
     const base = await this.start()
-    const token = randomBytes(24).toString("hex")
+    const token = fixedToken ?? randomBytes(24).toString("hex")
     this.endpoints.set(token, handler)
     return { url: `${base}/mcp/${token}`, token }
   }

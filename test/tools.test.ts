@@ -216,7 +216,7 @@ describe("bridged tools through agy", () => {
     expect(calls[0]).toMatchObject({ tool: "read", input: { path: "notes.md" }, context: { sessionID: "ses_1", agent: "plan" } })
 
     const call = parts.find((p) => p.type === "tool-call") as any
-    expect(call.toolName).toBe("mcp_opencode_read")
+    expect(call.toolName).toBe("read")
     expect(JSON.parse(call.input)).toEqual({ path: "notes.md", title: "Bridged call" })
     const text = parts.filter((p) => p.type === "text-delta").map((p: any) => p.delta).join("")
     expect(text).toBe("tool said: contents of notes.md")

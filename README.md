@@ -75,7 +75,10 @@ When Antigravity asks for approval (edits and commands in its default mode), the
 
 With `"opencodeTools": true` the plugin gives Antigravity OpenCode's tools: shell, read/edit/write, glob/grep, question, subagent, skills, websearch/webfetch, the browser, automations, image generation and every MCP server configured in OpenCode (Paper, Executor, …).
 
-- **How:** each session gets a local MCP server (`127.0.0.1`, random port, per-session secret token) passed to `agy acp` in `session/new` and `session/resume`. HTTP MCP servers need `agy acp --process-per-session`, which the plugin adds. Antigravity sees the tools as `mcp_opencode_<tool>`.
+- **How:** each session gets a local MCP server (`127.0.0.1`, random port, per-session secret token) passed to `agy acp` in `session/new` and `session/resume`. HTTP MCP servers need `agy acp --process-per-session`, which the plugin adds. Antigravity loads MCP tools lazily by default, so it reaches them through its `call_mcp_tool` wrapper (`ServerName`, `ToolName`, `Arguments`). OpenCode still shows each call under the tool's own name (`shell`, `read`, …), not `call_mcp_tool`.
+- **Eager tools (`"eager": true`):** Antigravity registers an MCP tool in its own tool declarations (as `mcp_opencode_<tool>`, callable in one step) only when the server is defined in its `mcp_config.json`. With `eager`, the plugin runs one MCP server on `127.0.0.1` (port `47821`, change it with `port`) for the whole OpenCode process and writes an `opencode` entry for it into `~/.gemini/config/mcp_config.json` (`mcpConfigPath` changes the file), with every directly declared tool marked eager. It passes no per-session server over ACP, and routes each call to its OpenCode session by the conversation ID Antigravity sends with the call. Other servers in the file are kept, and the entry is removed again when OpenCode stops. The entry holds a bearer token in plain text, and `agy` run outside OpenCode sees the server too (and fails to connect to it) while OpenCode is closed after a crash. Without `eager` each session gets its own server and Antigravity loads the tools lazily.
+- **System prompt:** the plugin appends a short "OpenCode tools" section to Antigravity's system prompt (`_meta.antigravity.systemPrompt.append` on `session/new` and `session/resume`). It names the `opencode` server, lists the exposed tools and says how to call them, so a custom Antigravity agent doesn't need its own tool instructions.
+- **Locations:** OpenCode loads the plugin once per location. Each instance has its own bridge, and a session always uses the bridge of its own location, so its tools run and its permission requests appear where the session lives.
 - **Where they run:** inside OpenCode, in the OpenCode session, through the same executors OpenCode's own agent uses. OpenCode's permission rules apply (a `deny` rule blocks the call; `ask` prompts in OpenCode). Antigravity's own approval prompt for these calls is answered automatically so you aren't asked twice.
 - **Size limit:** Antigravity keeps only the smallest MCP tools up to a total size and silently drops the rest (measured: about 58,000 characters of declarations). The plugin therefore declares the smallest tools itself, compacted, up to `directBudget` (30,000 characters by default), plus two helpers that are always present: `tool_search` (find tools, read full descriptions and schemas) and `tool_call` (run any tool by name). Every tool stays reachable even when it isn't declared directly.
 - **Timeouts:** Antigravity gives one MCP call about 180 seconds. Long shell commands, subagents or a `question` you leave unanswered fail after that.
@@ -89,6 +92,8 @@ This goes further than [pi-antigravity-thin-client](https://github.com/patlux/pi
     "opencodeTools": true,
     // or filter by tool ID (`*` wildcards) and set the direct budget:
     // "opencodeTools": { "exclude": ["paper_*"], "directBudget": 20000 },
+    // or register the tools eagerly through a fixed local server:
+    // "opencodeTools": { "include": ["shell", "read"], "eager": true },
   },
 }
 ```

@@ -20,11 +20,44 @@ export interface ToolFilter {
    * `tool_search` and `tool_call`. Default 30000.
    */
   directBudget?: number
+  /**
+   * Register the declared tools in Antigravity's own tool declarations (as `mcp_opencode_<tool>`)
+   * instead of letting it load them lazily through `call_mcp_tool`. Antigravity only allows that for
+   * servers defined in `mcp_config.json`, so the plugin keeps a fixed-port server entry there and
+   * removes it again when OpenCode stops. Default false.
+   */
+  eager?: boolean
+  /** Port of the eager server, on 127.0.0.1. Default 47821. */
+  port?: number
+  /** Antigravity's MCP config file. Default `~/.gemini/config/mcp_config.json`. */
+  mcpConfigPath?: string
 }
 
 /** Always-declared helpers that reach tools Antigravity did not get directly. */
 export const SEARCH_TOOL = "tool_search"
 export const CALL_TOOL = "tool_call"
+
+/** The text appended to Antigravity's system prompt so it knows where its tools come from. */
+export function toolInstructions(server: string, names: string[], eager = false): string {
+  const list = names.map((n) => `\`${n}\``).join(", ")
+  const intro = [
+    "# OpenCode tools",
+    "",
+    `Your tools come from the MCP server \`${server}\`: ${list}. They run inside OpenCode under its permission rules, so a call can be denied or can wait for the operator's approval.`,
+    "",
+  ]
+  if (eager) {
+    return [
+      ...intro,
+      `Call each tool directly by its declared name, \`mcp_${server}_<tool>\`, with that tool's own arguments. Other OpenCode tools are reachable through \`call_mcp_tool\` with \`ServerName: "${server}"\`, \`ToolName\` and \`Arguments\`; read their schema first with \`${SEARCH_TOOL}\` and \`{"names": ["<tool>"]}\`.`,
+    ].join("\n")
+  }
+  return [
+    ...intro,
+    `Call a tool with \`call_mcp_tool\`, passing \`ServerName: "${server}"\`, \`ToolName\` (the tool itself, for example \`${names[0] ?? "shell"}\`) and \`Arguments\` (that tool's own arguments). To read a tool's schema first, call \`${SEARCH_TOOL}\` with \`{"names": ["<tool>"]}\`. \`${CALL_TOOL}\` is only a fallback and takes \`{"tool": "<tool>", "input": {...}}\`; never call it or \`${SEARCH_TOOL}\` with empty arguments.`,
+  ].join("\n")
+}
+
 const DEFAULT_BUDGET = 30_000
 const DESCRIPTION_CAP = 600
 const PROPERTY_DESCRIPTION_CAP = 200
@@ -195,7 +228,7 @@ export class ToolRunner {
     if (name === SEARCH_TOOL) return this.search(args)
     if (name === CALL_TOOL) {
       const target = args.tool
-      if (typeof target !== "string" || target === CALL_TOOL || target === SEARCH_TOOL) return failure(`${CALL_TOOL} needs the name of an OpenCode tool.`)
+      if (typeof target !== "string" || target === CALL_TOOL || target === SEARCH_TOOL) return failure(`${CALL_TOOL} needs the name of an OpenCode tool. Expected arguments: {"tool": "<tool name>", "input": {<that tool's own arguments>}}. You can also call the tool directly with ToolName and Arguments.`)
       const input = args.input && typeof args.input === "object" && !Array.isArray(args.input) ? (args.input as Record<string, unknown>) : {}
       return this.call(sessionID, agent, target, input, signal)
     }
@@ -211,8 +244,12 @@ export class ToolRunner {
       }
     }
 
-    const messageID = await this.currentMessage(sessionID)
-    if (!messageID) return failure("The OpenCode session has no messages yet.")
+    const current = await this.currentMessage(sessionID)
+    if (!current) return failure("The OpenCode session has no messages yet.")
+    const messageID = current.id
+    // The session's own agent decides which permission rules apply. The agent recorded from the
+    // context hook is only a fallback, because it defaults to "build" when the hook has not run.
+    agent = current.agent ?? agent
     const callID = `call_agy_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
     try {
       const result = await tool.execute(input, {
@@ -225,16 +262,25 @@ export class ToolRunner {
       })
       return { content: toContent(result) }
     } catch (error) {
-      const message = (error as { message?: string })?.message ?? String(error)
+      // OpenCode wraps some failures (shell: "Unable to execute command") and keeps the real
+      // reason, such as "Permission denied: shell", in `error`.
+      const inner = (error as { error?: { message?: unknown } })?.error?.message
+      const message = typeof inner === "string" && inner ? inner : ((error as { message?: string })?.message ?? String(error))
       return failure(message)
     }
   }
 
-  private async currentMessage(sessionID: string): Promise<string | undefined> {
+  /** The latest message of the session and the agent it ran under. */
+  private async currentMessage(sessionID: string): Promise<{ id: string; agent?: string } | undefined> {
     const response = await this.ctx.session.context({ sessionID })
     const messages = (response?.data ?? response) as any[]
     if (!Array.isArray(messages)) return undefined
-    for (let i = messages.length - 1; i >= 0; i--) if (typeof messages[i]?.id === "string") return messages[i].id
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i]
+      if (typeof message?.id !== "string") continue
+      const agent = message.agent ?? message.metadata?.agent
+      return { id: message.id, agent: typeof agent === "string" ? agent : undefined }
+    }
     return undefined
   }
 }

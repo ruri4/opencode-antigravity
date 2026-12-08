@@ -6,7 +6,7 @@ import type {
   LanguageModelV3StreamPart,
   LanguageModelV3Usage,
 } from "@ai-sdk/provider"
-import type { Bridge, TurnResult, TurnSink } from "./bridge.ts"
+import { type Bridge, MCP_SERVER_NAME, MCP_TOOL_PREFIX, type TurnResult, type TurnSink } from "./bridge.ts"
 import { AUXILIARY_REFUSED, NO_NEW_PROMPT_REFUSED, ThinClientPolicyError } from "./policy.ts"
 
 export const PROVIDER_ID = "antigravity"
@@ -16,6 +16,8 @@ export const KIND_HEADER = "x-opencode-antigravity-kind"
 export const SESSION_HEADER = "x-opencode-session-id"
 
 const MAX_RESULT_CHARS = 20_000
+const MCP_WRAPPER = "call_mcp_tool"
+const MCP_INDIRECT = "tool_call"
 const WARNING = /^\s*⚠[^\n]*(?:quota|RESOURCE_EXHAUSTED|API error|high traffic|\b429\b|\b503\b)/i
 const QUOTA = /quota|RESOURCE_EXHAUSTED|\b429\b/i
 
@@ -152,16 +154,22 @@ export class TurnEmitter implements TurnSink {
     if (!id) return
     let entry = this.tools.get(id)
     if (!entry) {
+      const bridged = bridgedCall(update)
+      const finished = update.status === "completed" || update.status === "failed"
+      // The real tool name is inside the wrapper's input. If that has not arrived yet, wait for it.
+      if (!bridged && update.name === MCP_WRAPPER && !finished) return
       this.produced = true
       this.closeBlock()
-      const name = toolName(update)
+      const native = toolName(update)
+      // Eagerly registered tools arrive as `mcp_opencode_<tool>`; show the tool's own name.
+      const name = bridged ? bridged.name : native.startsWith(MCP_TOOL_PREFIX) ? native.slice(MCP_TOOL_PREFIX.length) : native
       entry = { name, done: false }
       this.tools.set(id, entry)
       this.enqueue({
         type: "tool-call",
         toolCallId: id,
         toolName: name,
-        input: JSON.stringify(toolInput(update)),
+        input: JSON.stringify(bridged ? bridged.input : toolInput(update)),
         providerExecuted: true,
         dynamic: true,
         providerMetadata: { [PROVIDER_ID]: { title: update.title ?? null, kind: update.kind ?? null } },
@@ -201,6 +209,25 @@ export class TurnEmitter implements TurnSink {
     }
     this.enqueue({ type: "finish", finishReason: finishReason(result?.stopReason, aborted), usage: usage(result, this.used) })
   }
+}
+
+/**
+ * Antigravity reaches MCP tools through its own `call_mcp_tool` wrapper (and `tool_call` for tools it
+ * has not loaded). Unwrap calls to this plugin's server so OpenCode shows the real tool and input.
+ */
+function bridgedCall(update: any): { name: string; input: Record<string, unknown> } | undefined {
+  const raw = update.rawInput ?? update.args
+  if (!raw || typeof raw !== "object" || raw.ServerName !== MCP_SERVER_NAME || typeof raw.ToolName !== "string") return undefined
+  let name: string = raw.ToolName
+  let args = raw.Arguments
+  if (name === MCP_INDIRECT && args && typeof args === "object" && typeof args.tool === "string") {
+    name = args.tool
+    args = args.input
+  }
+  const input: Record<string, unknown> = args && typeof args === "object" && !Array.isArray(args) ? { ...args } : {}
+  const summary = typeof raw.toolSummary === "string" ? raw.toolSummary : undefined
+  if (summary && !("title" in input)) input.title = summary
+  return { name: name.replace(/[^a-zA-Z0-9_-]/g, "_"), input }
 }
 
 function toolName(update: any): string {
@@ -281,7 +308,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
 
   constructor(
     readonly modelId: string,
-    private readonly getBridge: () => Bridge,
+    private readonly getBridge: (sessionID?: string) => Bridge,
   ) {}
 
   async doGenerate(): Promise<never> {
@@ -289,11 +316,11 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
   }
 
   async doStream(options: LanguageModelV3CallOptions) {
-    const bridge = this.getBridge()
     const kind = header(options.headers, KIND_HEADER) ?? "primary"
     if (kind !== "primary") throw new ThinClientPolicyError(AUXILIARY_REFUSED)
     const sessionID = header(options.headers, SESSION_HEADER)
     if (!sessionID) throw new ThinClientPolicyError(AUXILIARY_REFUSED)
+    const bridge = this.getBridge(sessionID)
 
     const { blocks, hasHistory } = extractPrompt(options.prompt)
     if (blocks.length === 0) throw new ThinClientPolicyError(NO_NEW_PROMPT_REFUSED)

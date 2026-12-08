@@ -3,7 +3,8 @@ import path from "node:path"
 import { AcpConnection, AcpRpcError, resolveAgyBinary } from "./acp.ts"
 import { type McpCallResult, McpHttpServer, type McpTool } from "./mcp.ts"
 import { REPLAY_REFUSED, RESUME_FAILED, ThinClientPolicyError } from "./policy.ts"
-import type { ToolFilter } from "./tools.ts"
+import { attach, detach, type StaticRoute, syncConfig } from "./static.ts"
+import { CALL_TOOL, SEARCH_TOOL, type ToolFilter, toolInstructions } from "./tools.ts"
 
 export interface BridgeOptions {
   /** Path to the `agy` executable. Defaults to OPENCODE_AGY_BIN, PATH and the usual install locations. */
@@ -105,6 +106,7 @@ export class Bridge {
   private idleTimer: ReturnType<typeof setTimeout> | undefined
   private disposed = false
   private mcp: McpHttpServer | undefined
+  private route: StaticRoute | undefined
   private readonly endpoints = new Map<string, { url: string; token: string }>()
   private readonly agents = new Map<string, string>()
   private readonly bridgedCalls = new Set<string>()
@@ -135,8 +137,34 @@ export class Bridge {
     return args
   }
 
+  /** Eager mode: one fixed server defined in Antigravity's `mcp_config.json`, instead of one per session. */
+  private get eagerMode(): boolean {
+    const tools = this.options.opencodeTools
+    return typeof tools === "object" && tools.eager === true
+  }
+
+  private async ensureEagerServer() {
+    const host = this.toolHost!
+    const tools = this.options.opencodeTools as ToolFilter
+    if (!this.route) {
+      const route: StaticRoute = {
+        sessionFor: (conversationID) => this.agyToSession.get(conversationID),
+        list: () => host.list(),
+        call: (sessionID, name, args, signal) => host.call(sessionID, this.agents.get(sessionID) ?? "build", name, args, signal),
+      }
+      await attach(route, { name: MCP_SERVER_NAME, port: tools.port, configPath: tools.mcpConfigPath, log: this.log })
+      this.route = route
+    }
+    // Antigravity reads the config when a session starts, so keep it current before every open.
+    syncConfig(await this.declaredTools())
+  }
+
   private async mcpServers(sessionID: string): Promise<unknown[]> {
     if (!this.toolsEnabled) return []
+    if (this.eagerMode) {
+      await this.ensureEagerServer()
+      return []
+    }
     let endpoint = this.endpoints.get(sessionID)
     if (!endpoint) {
       this.mcp ??= new McpHttpServer(this.log)
@@ -148,6 +176,20 @@ export class Bridge {
       this.endpoints.set(sessionID, endpoint)
     }
     return [{ type: "http", name: MCP_SERVER_NAME, url: endpoint.url, headers: [{ name: "Authorization", value: `Bearer ${endpoint.token}` }] }]
+  }
+
+  /** The tools Antigravity gets directly, without the discovery helpers. */
+  private async declaredTools(): Promise<string[]> {
+    if (!this.toolsEnabled) return []
+    const tools = await this.toolHost!.list()
+    return tools.map((t) => t.name).filter((name) => name !== SEARCH_TOOL && name !== CALL_TOOL)
+  }
+
+  /** Antigravity's system prompt gets a short section naming the OpenCode tools. */
+  private async sessionMeta(): Promise<{ _meta: Record<string, unknown> } | {}> {
+    const names = await this.declaredTools()
+    if (names.length === 0) return {}
+    return { _meta: { antigravity: { systemPrompt: { append: toolInstructions(MCP_SERVER_NAME, names, this.eagerMode) } } } }
   }
 
   get binary(): string {
@@ -207,6 +249,8 @@ export class Bridge {
     this.mcp?.close()
     this.mcp = undefined
     this.endpoints.clear()
+    if (this.route) detach(this.route)
+    this.route = undefined
   }
 
   // --- sessions ----------------------------------------------------------------------------
@@ -237,6 +281,7 @@ export class Bridge {
           sessionId: record.agySessionId,
           cwd: record.cwd,
           mcpServers: await this.mcpServers(sessionID),
+          ...(await this.sessionMeta()),
         })
       } catch (error) {
         this.log("session/resume failed", { sessionID, error: String(error) })
@@ -248,7 +293,11 @@ export class Bridge {
     if (hasHistory) throw new ThinClientPolicyError(REPLAY_REFUSED)
 
     const cwd = await this.sessionDirectory(sessionID)
-    const result = await connection.request("session/new", { cwd, mcpServers: await this.mcpServers(sessionID) })
+    const result = await connection.request("session/new", {
+      cwd,
+      mcpServers: await this.mcpServers(sessionID),
+      ...(await this.sessionMeta()),
+    })
     await this.host.storage.set(storageKey(sessionID), { agySessionId: result.sessionId, cwd } satisfies SessionRecord)
     const live = this.track(sessionID, result.sessionId, result)
     if (this.options.mode) await this.setOption(connection, live, "mode", this.options.mode)
