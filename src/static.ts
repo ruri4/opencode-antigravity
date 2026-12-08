@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
+import { atomicUpdateJson, ParseFileError } from "./atomic.ts"
 import { type McpCallResult, McpHttpServer, type McpTool } from "./mcp.ts"
 
 /**
@@ -53,18 +54,23 @@ export function defaultConfigPath(): string {
   return path.join(homedir(), ".gemini", "config", "mcp_config.json")
 }
 
-function readConfig(file: string): Record<string, any> {
-  if (!existsSync(file)) return {}
-  const text = readFileSync(file, "utf8")
-  if (!text.trim()) return {}
-  const parsed = JSON.parse(text)
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${file} is not a JSON object`)
-  return parsed
-}
-
-function writeConfig(file: string, config: Record<string, unknown>) {
-  mkdirSync(path.dirname(file), { recursive: true })
-  writeFileSync(file, JSON.stringify(config, null, 2) + "\n")
+async function readExistingConfig(file: string): Promise<Record<string, unknown>> {
+  let raw: string
+  try {
+    raw = await readFile(file, "utf8")
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return {}
+    throw err
+  }
+  if (!raw.trim()) return {}
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (err) {
+    throw new ParseFileError(file, err)
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new ParseFileError(file, new TypeError("expected a JSON object"))
+  return parsed as Record<string, unknown>
 }
 
 /** The token of an existing entry, so a restart keeps the same URL when nothing else changed. */
@@ -76,7 +82,7 @@ function existingToken(config: Record<string, any>, name: string): string | unde
 async function start(options: StaticOptions): Promise<Shared> {
   const log = options.log ?? (() => {})
   const configPath = options.configPath ?? defaultConfigPath()
-  const token = existingToken(readConfig(configPath), options.name) ?? randomBytes(24).toString("hex")
+  const token = existingToken(await readExistingConfig(configPath), options.name) ?? randomBytes(24).toString("hex")
   const server = new McpHttpServer(log, options.port ?? DEFAULT_PORT)
   const shared: Shared = { server, token, url: "", routes: new Set(), name: options.name, configPath }
   const endpoint = await server.register(
@@ -107,55 +113,80 @@ async function start(options: StaticOptions): Promise<Shared> {
 /** Starts the shared server if needed and adds a route to it. */
 export async function attach(route: StaticRoute, options: StaticOptions): Promise<void> {
   const s = state()
-  s.starting ??= start(options).then(
-    (shared) => (s.shared = shared),
-    (error) => {
-      s.starting = undefined
-      throw error
-    },
-  )
-  const shared = await s.starting
-  shared.routes.add(route)
+  if (s.shared) {
+    s.shared.routes.add(route)
+    return
+  }
+  // If `detach` cleared `s.shared` while we were awaiting, start over with a fresh server.
+  for (;;) {
+    const pending = (s.starting ??= start(options).then(
+      (shared) => (s.shared = shared),
+      (error) => {
+        s.starting = undefined
+        throw error
+      },
+    ))
+    const shared = await pending
+    if (state().shared === shared) {
+      shared.routes.add(route)
+      return
+    }
+  }
 }
 
 /**
  * Makes `mcp_config.json` define this server with the given tools registered eagerly. Other servers
  * and other fields of the entry are kept. Writes only when something changed.
  */
-export function syncConfig(toolNames: string[]): boolean {
+export async function syncConfig(toolNames: string[]): Promise<boolean> {
   const shared = state().shared
   if (!shared) return false
-  const config = readConfig(shared.configPath)
-  const servers = (config.mcpServers && typeof config.mcpServers === "object" ? config.mcpServers : {}) as Record<string, any>
-  const before = JSON.stringify(servers[shared.name])
-  const entry = { ...(servers[shared.name] ?? {}) }
-  entry.serverUrl = shared.url
-  entry.headers = { ...(entry.headers ?? {}), Authorization: `Bearer ${shared.token}` }
-  entry.tools = { ...(entry.tools ?? {}) }
-  for (const name of toolNames) entry.tools[name] = { ...(entry.tools[name] ?? {}), eager: true }
-  servers[shared.name] = entry
-  if (JSON.stringify(entry) === before) return false
-  writeConfig(shared.configPath, { ...config, mcpServers: servers })
-  return true
+  return atomicUpdateJson(
+    shared.configPath,
+    (config) => {
+      const servers = (config.mcpServers && typeof config.mcpServers === "object" ? config.mcpServers : {}) as Record<string, any>
+      const prevEntry = servers[shared.name]
+      const entry = { ...(prevEntry ?? {}) }
+      entry.serverUrl = shared.url
+      entry.headers = { ...(entry.headers ?? {}), Authorization: `Bearer ${shared.token}` }
+      // Rebuilt from scratch so tools dropped from `toolNames` do not linger as eager declarations.
+      const prevTools = (entry.tools ?? {}) as Record<string, any>
+      entry.tools = Object.fromEntries(toolNames.map((name) => [name, { ...(prevTools[name] ?? {}), eager: true }]))
+      if (JSON.stringify(entry) === JSON.stringify(prevEntry)) return undefined
+      return { ...config, mcpServers: { ...servers, [shared.name]: entry } }
+    },
+    { mode: 0o600 },
+  )
 }
 
 /** Removes a route. The last one stops the server and removes the config entry again. */
-export function detach(route: StaticRoute) {
+export async function detach(route: StaticRoute): Promise<void> {
   const s = state()
+  // A detach racing a pending attach must see the route set that attach is about to populate.
+  if (!s.shared && s.starting) await s.starting.catch(() => undefined)
   const shared = s.shared
   if (!shared) return
   shared.routes.delete(route)
   if (shared.routes.size > 0) return
-  try {
-    const config = readConfig(shared.configPath)
-    if (config.mcpServers?.[shared.name]?.serverUrl === shared.url) {
-      delete config.mcpServers[shared.name]
-      writeConfig(shared.configPath, config)
-    }
-  } catch {
-    // The file is gone or was edited into something unreadable; leave it alone.
-  }
-  shared.server.close()
+  // Cleared synchronously so a concurrent attach starts a fresh server instead of adding a route to
+  // the one being closed here.
+  const closing = shared
   s.shared = undefined
   s.starting = undefined
+  try {
+    await atomicUpdateJson(closing.configPath, (config) => {
+      const servers = (config.mcpServers && typeof config.mcpServers === "object" ? config.mcpServers : {}) as Record<string, any>
+      if (servers?.[closing.name]?.serverUrl !== closing.url) return undefined
+      const remaining = { ...servers }
+      delete remaining[closing.name]
+      const next: Record<string, unknown> = { ...config }
+      if (Object.keys(remaining).length === 0) delete next.mcpServers
+      else next.mcpServers = remaining
+      return next
+    })
+  } catch {
+    // The file is gone or was edited into something unreadable; leave it alone.
+  } finally {
+    closing.server.close()
+  }
 }
